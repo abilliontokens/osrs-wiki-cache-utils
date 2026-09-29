@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) const CACHE_ORIGIN: &str = "https://github.com/Joshua-F/osrs-dumps";
+/// Document kind of whole `symbols/**/*.sym` files; their IDs are the gameval table names.
+pub(crate) const SYMBOLS_KIND: &str = "symbols";
 
 #[derive(Debug, Clone)]
 pub(crate) struct CacheDocument {
@@ -37,6 +39,60 @@ pub(crate) struct CacheMetadata {
 pub(crate) struct CacheSnapshot {
     pub metadata: CacheMetadata,
     pub documents: Vec<CacheDocument>,
+}
+
+/// One gameval mapping declared by an osrs-dumps symbol file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SymbolGameVal<'a> {
+    pub key: &'a str,
+    /// The mapped value as written: an ID, `iface:com`, `table:col[:tuple]`, or a constant.
+    pub id_text: &'a str,
+    /// `id_text` when it is a plain integer.
+    pub id: Option<i64>,
+}
+
+/// Parses one `symbols/**/*.sym` file whose path below `symbols/`, without `.sym`, is `table`.
+///
+/// `constant/*` files hold `name<TAB>value`. Every other file holds `id<TAB>name[<TAB>type]`,
+/// including `component` (`iface:com<TAB>iface:name`) and `dbcolumn`
+/// (`table:col[:tuple]<TAB>table:name[:tuple]<TAB>type`).
+pub(crate) fn symbol_gamevals<'a>(table: &str, content: &'a str) -> Result<Vec<SymbolGameVal<'a>>> {
+    let constant = table.starts_with("constant/");
+    content
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .enumerate()
+        .filter(|(_, line)| !line.is_empty())
+        .map(|(index, line)| {
+            let mut fields = line.split('\t');
+            let (Some(first), Some(second)) = (fields.next(), fields.next()) else {
+                bail!(
+                    "symbols/{table}.sym line {} has no tab-separated value",
+                    index + 1
+                );
+            };
+            let (key, id_text) = if constant {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            if key.is_empty() || id_text.is_empty() {
+                bail!("symbols/{table}.sym line {} has an empty field", index + 1);
+            }
+            Ok(SymbolGameVal {
+                key,
+                id_text,
+                id: plain_integer(id_text),
+            })
+        })
+        .collect()
+}
+
+/// The value of canonical decimal text such as `-1` or `4151`; `+1` and `007` are not plain.
+fn plain_integer(text: &str) -> Option<i64> {
+    text.parse::<i64>()
+        .ok()
+        .filter(|value| value.to_string() == text)
 }
 
 pub(crate) fn read_cache_dump(root: &Path, expected_commit: &str) -> Result<CacheSnapshot> {
@@ -173,7 +229,7 @@ fn read_symbol_documents(root: &Path, documents: &mut Vec<CacheDocument>) -> Res
             .map(|component| component.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
-        documents.push(document("symbols", &id, &id, &relative, &content));
+        documents.push(document(SYMBOLS_KIND, &id, &id, &relative, &content));
     }
     Ok(())
 }
@@ -204,7 +260,7 @@ fn split_records<'a>(content: &'a str, marker: &str) -> Vec<&'a str> {
         .collect()
 }
 
-fn record_symbol(record: &str) -> Option<String> {
+pub(crate) fn record_symbol(record: &str) -> Option<String> {
     record.lines().find_map(|line| {
         line.strip_prefix('[')
             .and_then(|line| line.strip_suffix(']'))
@@ -278,6 +334,52 @@ mod tests {
     }
 
     #[test]
+    fn parses_default_symbol_format_with_optional_type_column() {
+        let rows = symbol_gamevals("obj", "0\tmcannonremains\r\n1\tmcannonball\n").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].key, "mcannonremains");
+        assert_eq!(rows[0].id_text, "0");
+        assert_eq!(rows[0].id, Some(0));
+        let rows = symbol_gamevals("param", "0\tparam_0\tint\r\n").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "param_0");
+        assert_eq!(rows[0].id, Some(0));
+        let rows = symbol_gamevals("if_script", "-2050946704\tifscript_2244020592\tint\n").unwrap();
+        assert_eq!(rows[0].id, Some(-2050946704));
+    }
+
+    #[test]
+    fn parses_swapped_constant_and_special_symbol_formats() {
+        let rows = symbol_gamevals("constant/iftype", "iftype_layer\t0\n").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "iftype_layer");
+        assert_eq!(rows[0].id_text, "0");
+        assert_eq!(rows[0].id, Some(0));
+        let rows = symbol_gamevals("constant/int", "min_32bit_int\t-2147483648\n").unwrap();
+        assert_eq!(rows[0].id, Some(-2147483648));
+        let rows = symbol_gamevals("component", "0:0\t100guide_eggs_overlay:universe\r\n").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "100guide_eggs_overlay:universe");
+        assert_eq!(rows[0].id_text, "0:0");
+        assert_eq!(rows[0].id, None);
+        let rows = symbol_gamevals("dbcolumn", "0:0\tquest:id\tint\r\n").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, "quest:id");
+        assert_eq!(rows[0].id_text, "0:0");
+        assert_eq!(rows[0].id, None);
+    }
+
+    #[test]
+    fn rejects_noncanonical_integers_and_malformed_symbol_lines() {
+        assert_eq!(symbol_gamevals("obj", "007\todd\n").unwrap()[0].id, None);
+        assert_eq!(symbol_gamevals("obj", "+1\todd\n").unwrap()[0].id, None);
+        assert!(symbol_gamevals("obj", "").unwrap().is_empty());
+        assert!(symbol_gamevals("obj", "no-tabs-here\n").is_err());
+        assert!(symbol_gamevals("obj", "\t\n").is_err());
+        assert!(symbol_gamevals("obj", "0\t\n").is_err());
+    }
+
+    #[test]
     fn splits_uncommented_texture_records() {
         let content = "[material_0]\nsprite=door\n\n[material_1]\nsprite=water\n";
         let records = split_records(content, "[");
@@ -334,9 +436,9 @@ mod tests {
             document.kind == "script" && document.id == "123" && document.symbol == "ge_init"
         }));
         assert!(
-            documents
-                .iter()
-                .any(|document| { document.kind == "symbols" && document.id == "constant/iftype" })
+            documents.iter().any(|document| {
+                document.kind == SYMBOLS_KIND && document.id == "constant/iftype"
+            })
         );
     }
 

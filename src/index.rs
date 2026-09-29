@@ -17,13 +17,17 @@ use crate::{
     CONTENT_LICENSE, CONTENT_LICENSE_URL, WIKI_ORIGIN,
     cache::{CACHE_ORIGIN, CacheDocument, CacheMetadata, CacheSnapshot, read_cache_dump},
     code::{
-        CodeDocument, CodeMetadata, CodeSnapshot, PLUGINHUB_SEARCHER_ORIGIN, read_code_sources,
+        CodeDocument, CodeMetadata, CodeSnapshot, CodeSources, PLUGINHUB_SEARCHER_ORIGIN,
+        read_code_sources,
     },
     equipment,
     extract::{chunks_for_section, extract_page},
+    gamevals,
+    microbot::{MICROBOT_ORIGIN, is_microbot_kind},
     model::{AliasManifest, PageManifest, SnapshotMetadata},
+    reboxed,
     snapshot::{read_json_lines, verify_snapshot},
-    spawns,
+    spawns, transcripts, wikidata, wikitext,
 };
 
 const TEXT_CAP: usize = 16_000;
@@ -223,12 +227,13 @@ struct PageRow {
 }
 
 pub struct SearchEngine {
-    connection: Connection,
+    connection: Option<Connection>,
     cache_connection: Option<Connection>,
     code_connection: Option<Connection>,
     snapshot_date: String,
     cache: Option<CacheMetadata>,
     code: Option<CodeMetadata>,
+    server_gamevals: Option<std::sync::Arc<crate::server_gamevals::ServerGameValIndex>>,
 }
 
 pub fn build_index(snapshot: &Path, database: &Path) -> Result<()> {
@@ -274,6 +279,39 @@ pub fn build_equipment_index(database: &Path) -> Result<()> {
     transaction.commit()?;
     eprintln!("equipment index complete: {items} items, {requirements} requirements");
     Ok(())
+}
+
+/// Replaces the osrsreboxed-db shops, NPC drop tables, slayer tasks, NPC menu options,
+/// and runnable dialogue from a clean checkout pinned at `commit`.
+pub fn build_reboxed_index(
+    database: &Path,
+    checkout: &Path,
+    commit: &str,
+) -> Result<reboxed::ReboxedCounts> {
+    if !database.exists() || !current_schema(database, "wiki")? {
+        bail!("{} is not a compatible Wiki index", database.display());
+    }
+    let mut connection = Connection::open(database)?;
+    reboxed::create_schema(&connection)?;
+    let transaction = connection.transaction()?;
+    let counts = reboxed::rebuild(&transaction, checkout, commit)?;
+    transaction.commit()?;
+    Ok(counts)
+}
+
+/// Rebuilds the dialogue cache (every `Transcript:` page, parsed) behind `search_dialogue`.
+/// Returns the transcript and dialogue-node counts.
+pub fn build_dialogue_index(database: &Path) -> Result<(usize, usize)> {
+    if !database.exists() || !current_schema(database, "wiki")? {
+        bail!("{} is not a compatible Wiki index", database.display());
+    }
+    let mut connection = Connection::open(database)?;
+    transcripts::create_schema(&connection)?;
+    let transaction = connection.transaction()?;
+    let counts = transcripts::rebuild(&transaction)?;
+    transaction.commit()?;
+    connection.execute_batch("PRAGMA optimize;")?;
+    Ok(counts)
 }
 
 /// Rebuilds structured Wiki spawns and optionally replaces pinned mejrs NPC rows.
@@ -453,6 +491,23 @@ fn update_index(
     Ok(())
 }
 
+/// Replaces the pinned mcp-osrs jingle names in a cache index from a clean checkout at
+/// `commit`.
+pub fn build_gameval_extras(
+    database: &Path,
+    checkout: &Path,
+    commit: &str,
+) -> Result<gamevals::ExtrasImport> {
+    if !database.exists() || !current_schema(database, "cache")? {
+        bail!("{} is not a compatible cache index", database.display());
+    }
+    let mut connection = Connection::open(database)?;
+    let transaction = connection.transaction()?;
+    let imported = gamevals::import_mcp_osrs(&transaction, checkout, commit)?;
+    transaction.commit()?;
+    Ok(imported)
+}
+
 /// Builds or incrementally updates the standalone decoded game-cache index.
 pub fn build_cache_index(database: &Path, cache_dump: &Path, cache_commit: &str) -> Result<()> {
     let cache = read_cache_dump(cache_dump, cache_commit)?;
@@ -463,6 +518,7 @@ pub fn build_cache_index(database: &Path, cache_dump: &Path, cache_commit: &str)
         transaction.commit()?;
         connection.execute_batch("PRAGMA optimize;")?;
         verify_page_count(&connection, "cache", cache.documents.len())?;
+        gamevals::verify_pinned(&connection, &cache.documents)?;
         eprintln!(
             "cache update: {} changed, {} removed, {} unchanged",
             counts.0, counts.1, counts.2
@@ -523,37 +579,19 @@ pub fn build_cache_index(database: &Path, cache_dump: &Path, cache_commit: &str)
             cache.documents.len()
         );
     }
-    verify_page_count(&connection, "cache", cache.documents.len())?;
+    let gamevals = gamevals::refresh_pinned(&connection, &cache.documents)?;
+    gamevals::verify_pinned(&connection, &cache.documents)?;
     connection.execute_batch("PRAGMA optimize;")?;
     drop(connection);
     fs::rename(&temporary, database)?;
     eprintln!("cache index complete: {} entries", cache.documents.len());
+    eprintln!("cache index complete: {gamevals} pinned gamevals");
     Ok(())
 }
 
-/// Builds or incrementally updates the standalone RuneLite and Plugin Hub source index.
-#[allow(clippy::too_many_arguments)]
-pub fn build_code_index(
-    database: &Path,
-    pluginhub_repo: &Path,
-    pluginhub_commit: &str,
-    runelite_repo: &Path,
-    runelite_commit: &str,
-    tooling_repo: &Path,
-    tooling_commit: &str,
-    http_api_repo: &Path,
-    http_api_commit: &str,
-) -> Result<()> {
-    let mut code = read_code_sources(
-        pluginhub_repo,
-        pluginhub_commit,
-        runelite_repo,
-        runelite_commit,
-        tooling_repo,
-        tooling_commit,
-        http_api_repo,
-        http_api_commit,
-    )?;
+/// Builds or incrementally updates the standalone RuneLite, Plugin Hub, and Microbot source index.
+pub fn build_code_index(database: &Path, sources: &CodeSources<'_>) -> Result<()> {
+    let mut code = read_code_sources(sources)?;
     code.documents
         .retain(|document| !excluded_code_entry(&document.kind, &document.id));
     code.metadata.entries = code.documents.len();
@@ -584,15 +622,12 @@ pub fn build_code_index(
     let temporary = database.with_extension("sqlite.part");
     let mut connection = Connection::open(&temporary)?;
     if current_schema(&temporary, "code")? {
-        let stored: CodeMetadata = serde_json::from_str(&connection.query_row(
-            "SELECT value FROM meta WHERE key = 'code'",
-            [],
-            |row| row.get::<_, String>(0),
-        )?)?;
-        if stored.pluginhub_commit != code.metadata.pluginhub_commit
-            || stored.runelite_commit != code.metadata.runelite_commit
-            || stored.pluginhub_tooling_commit != code.metadata.pluginhub_tooling_commit
-            || stored.http_api_commit != code.metadata.http_api_commit
+        let stored: String =
+            connection.query_row("SELECT value FROM meta WHERE key = 'code'", [], |row| {
+                row.get(0)
+            })?;
+        if !serde_json::from_str::<CodeMetadata>(&stored)
+            .is_ok_and(|stored| stored.same_sources(&code.metadata))
         {
             bail!(
                 "partial code index belongs to different source commits; remove {} to rebuild",
@@ -637,8 +672,9 @@ pub fn build_code_index(
     drop(connection);
     fs::rename(&temporary, database)?;
     eprintln!(
-        "code index complete: {} plugins, {} Java files",
+        "code index complete: {} Plugin Hub plugins, {} Microbot Hub plugins, {} Java files",
         code.metadata.plugins,
+        code.metadata.microbot_plugins,
         code.documents.len()
     );
     Ok(())
@@ -685,6 +721,9 @@ fn update_cache(
     transaction: &Transaction<'_>,
     cache: &CacheSnapshot,
 ) -> Result<(usize, usize, usize)> {
+    // Databases built before the equipment tables existed still need them for `delete_page`.
+    equipment::create_schema(transaction)?;
+    gamevals::refresh_pinned(transaction, &cache.documents)?;
     let existing = {
         let mut statement = transaction.prepare(
             "SELECT ce.kind, ce.entry_id, ce.page_id, p.content_sha256, p.title FROM cache_entries ce JOIN pages p ON p.id = ce.page_id",
@@ -825,6 +864,8 @@ fn update_code(
     transaction: &Transaction<'_>,
     code: &CodeSnapshot,
 ) -> Result<(usize, usize, usize)> {
+    // Databases built before the equipment tables existed still need them for `delete_page`.
+    equipment::create_schema(transaction)?;
     let existing = {
         let mut statement = transaction.prepare(
             "SELECT ce.kind, ce.entry_id, ce.page_id, p.content_sha256, p.title FROM cache_entries ce JOIN pages p ON p.id = ce.page_id",
@@ -1086,11 +1127,12 @@ fn parse_df_available(output: &str) -> Option<u64> {
         .map(|kilobytes| kilobytes * 1024)
 }
 
-fn validate_search(query: &str, limit: usize) -> Result<()> {
-    if query.trim().is_empty() || limit == 0 || limit > 20 {
-        bail!("query must be non-empty and limit must be between 1 and 20");
+/// A search's result count: `limit` within `1..=CANDIDATE_LIMIT`, the most one ranking yields.
+fn search_limit(query: &str, limit: usize) -> Result<usize> {
+    if query.trim().is_empty() {
+        bail!("query must be non-empty");
     }
-    Ok(())
+    Ok(limit.clamp(1, CANDIDATE_LIMIT))
 }
 
 fn open_database(database: &Path) -> Result<Connection> {
@@ -1108,6 +1150,12 @@ fn open_optional_database(database: Option<&Path>) -> Result<Option<Connection>>
 }
 
 impl SearchEngine {
+    fn wiki_connection(&self) -> Result<&Connection> {
+        self.connection
+            .as_ref()
+            .context("Wiki database is not configured")
+    }
+
     pub fn open(
         database: &Path,
         cache_database: Option<&Path>,
@@ -1143,15 +1191,111 @@ impl SearchEngine {
                 )?)
             })
             .transpose()?
-            .map(|value| serde_json::from_str(&value))
+            .map(|value| {
+                serde_json::from_str(&value)
+                    .context("decode code metadata; rebuild the code database with code-index")
+            })
             .transpose()?;
         Ok(Self {
-            connection,
+            connection: Some(connection),
             cache_connection,
             code_connection,
             snapshot_date: metadata.snapshot_date,
             cache,
             code,
+            server_gamevals: None,
+        })
+    }
+
+    /// Opens the engine for gameval search alone, which needs no Wiki database.
+    pub fn open_gamevals(
+        cache_database: Option<&Path>,
+        server_root: Option<&Path>,
+    ) -> Result<Self> {
+        let cache_connection = open_optional_database(cache_database)?;
+        let server_gamevals = gamevals::load_server(server_root)?.map(std::sync::Arc::new);
+        Ok(Self {
+            connection: None,
+            cache_connection,
+            code_connection: None,
+            snapshot_date: String::new(),
+            cache: None,
+            code: None,
+            server_gamevals,
+        })
+    }
+
+    /// Finds every spawn row stored for one Wiki page, like Kotlin's `wikiNpcSpawns`.
+    ///
+    /// The title resolves exactly like `page()`: exact title, then redirects and aliases,
+    /// case-insensitively. Infobox NPC ids resolve to `npc.*` gameval full keys through
+    /// `gamevals`; a configured-but-absent infobox id source leaves them empty with a note.
+    pub fn page_spawns(
+        &self,
+        title: &str,
+        name: Option<&str>,
+        location: Option<&str>,
+        entity: Option<&str>,
+        server_root: Option<&Path>,
+    ) -> Result<spawns::PageSpawnsOutput> {
+        let server = gamevals::load_server(server_root)?;
+        self.page_spawns_with(title, name, location, entity, server.as_ref())
+    }
+
+    /// `page_spawns` with an already-loaded server index (the MCP server caches it).
+    pub fn page_spawns_with(
+        &self,
+        title: &str,
+        name: Option<&str>,
+        location: Option<&str>,
+        entity: Option<&str>,
+        server: Option<&crate::server_gamevals::ServerGameValIndex>,
+    ) -> Result<spawns::PageSpawnsOutput> {
+        let pinned = self.cache_connection.as_ref();
+        let page = self.page_row(title)?;
+        let filters = spawns::PageSpawnFilters {
+            name,
+            location,
+            entity,
+        };
+        let (rows, page_total) = spawns::page_rows(self.wiki_connection()?, page.id, &filters)?;
+        let html = spawns::page_html(self.wiki_connection()?, page.id)?;
+        let parsed = spawns::templates(&html)?;
+        let lines = spawns::infobox_id_lines(&parsed);
+        let sources = gamevals::GameValSources::new(pinned, server)?;
+        let mut notes = Vec::new();
+        if lines.is_empty() {
+            notes.push("page has no Infobox Monster/NPC id lines".to_string());
+        } else if !sources.has_sources() {
+            notes.push(format!(
+                "infobox ids unresolved: {}",
+                sources.notes().join("; ")
+            ));
+        }
+        let infobox_npc_ids = lines
+            .into_iter()
+            .map(|line| spawns::InfoboxNpcIds {
+                label: line.label,
+                ids: line
+                    .npc_ids
+                    .into_iter()
+                    .map(|id| spawns::InfoboxNpcId {
+                        id,
+                        full_keys: sources.full_keys("npc", i64::from(id)),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let results = rows.into_iter().map(|(spawn, _)| spawn).collect::<Vec<_>>();
+        let total = results.len();
+        Ok(spawns::PageSpawnsOutput {
+            title: page.title,
+            url: page.url,
+            results,
+            total,
+            page_total,
+            infobox_npc_ids,
+            notes,
         })
     }
 
@@ -1163,11 +1307,36 @@ impl SearchEngine {
         name: Option<&str>,
         limit: usize,
     ) -> Result<spawns::SpawnSearchOutput> {
-        spawns::search(&self.connection, entity_type, entity_id, name, limit)
+        let connection = self
+            .connection
+            .as_ref()
+            .context("Wiki database is not configured")?;
+        spawns::search(connection, entity_type, entity_id, name, limit)
+    }
+
+    /// The pinned cache connection behind gameval search, if one is configured.
+    pub fn cache_gamevals(&self) -> Option<&Connection> {
+        self.cache_connection.as_ref()
+    }
+
+    /// Searches pinned and server gamevals, mirroring Kotlin's `gameval_search`.
+    pub fn search_gamevals(
+        &self,
+        query: Option<&str>,
+        table: Option<&str>,
+        id: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<gamevals::GameValSearchOutput> {
+        let sources = gamevals::GameValSources::new(
+            self.cache_connection.as_ref(),
+            self.server_gamevals.as_deref(),
+        )?;
+        gamevals::search(&sources, query, table, id, limit, offset)
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<SearchOutput> {
-        self.search_source(&self.connection, query, limit, "wiki", None)
+        self.search_source(self.wiki_connection()?, query, limit, "wiki", None)
     }
 
     /// Searches decoded, revision-pinned game-cache records, optionally by kind.
@@ -1208,8 +1377,8 @@ impl SearchEngine {
 
     /// Searches all indexed Wiki and game-cache content in one ranking.
     pub fn search_unified(&self, query: &str, limit: usize) -> Result<UnifiedSearchOutput> {
-        validate_search(query, limit)?;
-        let wiki = self.rank_rows(&self.connection, query, "wiki", None)?;
+        let limit = search_limit(query, limit)?;
+        let wiki = self.rank_rows(self.wiki_connection()?, query, "wiki", None)?;
         let cache = self
             .cache_connection
             .as_ref()
@@ -1232,7 +1401,7 @@ impl SearchEngine {
         let wiki_sources = wiki_rows
             .into_iter()
             .map(|row| {
-                self.page_row_by_id(&self.connection, row.page_id)
+                self.page_row_by_id(self.wiki_connection()?, row.page_id)
                     .map(|page| source(&page))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1270,7 +1439,7 @@ impl SearchEngine {
         source_kind: &str,
         cache_kind: Option<&str>,
     ) -> Result<SearchOutput> {
-        validate_search(query, limit)?;
+        let limit = search_limit(query, limit)?;
         let rows = self.rank_rows(connection, query, source_kind, cache_kind)?;
         let total = rows.len();
         let results = rows.into_iter().take(limit).collect::<Vec<_>>();
@@ -1281,10 +1450,19 @@ impl SearchEngine {
                     .map(|page| source(&page))
             })
             .collect::<Result<Vec<_>>>()?;
+        let provenance = if source_kind == "code" {
+            let kinds = results
+                .iter()
+                .filter_map(|row| row.kind.as_deref())
+                .collect::<Vec<_>>();
+            self.code_provenance(&kinds, sources)
+        } else {
+            self.provenance(source_kind, sources)
+        };
         Ok(SearchOutput {
             results,
             total,
-            provenance: self.provenance(source_kind, sources),
+            provenance,
         })
     }
 
@@ -1350,7 +1528,7 @@ impl SearchEngine {
 
     pub fn page(&self, title: &str) -> Result<PageOutput> {
         let page = self.page_row(title)?;
-        let sections = self.section_rows(&self.connection, page.id)?;
+        let sections = self.section_rows(self.wiki_connection()?, page.id)?;
         let content = sections
             .iter()
             .map(|(_, _, heading, content)| format!("## {heading}\n\n{content}"))
@@ -1388,7 +1566,7 @@ impl SearchEngine {
 
     pub fn sections(&self, title: &str) -> Result<SectionsOutput> {
         let page = self.page_row(title)?;
-        let rows = self.section_rows(&self.connection, page.id)?;
+        let rows = self.section_rows(self.wiki_connection()?, page.id)?;
         let total = rows.len();
         let sections = rows
             .into_iter()
@@ -1411,7 +1589,7 @@ impl SearchEngine {
     pub fn section(&self, title: &str, section: i64) -> Result<SectionOutput> {
         let page = self.page_row(title)?;
         let content: String = self
-            .connection
+            .wiki_connection()?
             .query_row(
                 "SELECT content FROM sections WHERE page_id = ?1 AND section_index = ?2",
                 params![page.id, section],
@@ -1435,6 +1613,255 @@ impl SearchEngine {
                 .collect(),
             provenance: self.provenance("wiki", vec![source(&page)]),
         })
+    }
+
+    /// Renders a `Transcript:` page (title with or without the prefix) as indented text.
+    pub fn transcript(
+        &self,
+        title: &str,
+        section: Option<usize>,
+        offset: usize,
+    ) -> Result<transcripts::TranscriptOutput> {
+        let (page, html) = self.transcript_page(title)?;
+        transcripts::transcript(self.wiki_page(&page), &html, section, offset)
+    }
+
+    /// Structured dialogue nodes of a `Transcript:` page; NPC dialogue pages also list the
+    /// other transcripts that name the NPC as a participant.
+    pub fn dialogue(
+        &self,
+        title: &str,
+        query: &transcripts::DialogueQuery<'_>,
+    ) -> Result<transcripts::DialogueOutput> {
+        let (page, html) = self.transcript_page(title)?;
+        let mut output = transcripts::dialogue(self.wiki_page(&page), &html, query)?;
+        if query.offset == 0 && transcripts::is_npc_dialogue(output.transcript_type.as_deref()) {
+            let subject = page
+                .title
+                .strip_prefix(transcripts::PREFIX)
+                .unwrap_or(&page.title);
+            match transcripts::related_transcripts(self.wiki_connection()?, subject, page.id)? {
+                Some(related) => output.related_transcripts = related,
+                None => output.warnings.push(
+                    "This database has no dialogue cache; run dialogue-index to list related transcripts."
+                        .to_string(),
+                ),
+            }
+        }
+        Ok(output)
+    }
+
+    /// osrsreboxed-db shops opened by an NPC (id or name), or a shop by name.
+    pub fn shop_stock(
+        &self,
+        npc: Option<&str>,
+        shop: Option<&str>,
+    ) -> Result<reboxed::ShopStockOutput> {
+        reboxed::shop_stock(self.wiki_connection()?, npc, shop)
+    }
+
+    /// osrsreboxed-db drop tables of an NPC id, or of every NPC with a name.
+    pub fn npc_drops(&self, npc: &str) -> Result<reboxed::NpcDropsOutput> {
+        reboxed::npc_drops(self.wiki_connection()?, npc)
+    }
+
+    /// osrsreboxed-db slayer masters and their tasks.
+    pub fn slayer_tasks(
+        &self,
+        master: Option<&str>,
+        task: Option<&str>,
+    ) -> Result<reboxed::SlayerTasksOutput> {
+        reboxed::slayer_tasks(self.wiki_connection()?, master, task)
+    }
+
+    /// osrsreboxed-db menu options, dialogue candidates, and shops of an NPC id or name.
+    pub fn npc_interactions(&self, npc: &str) -> Result<reboxed::NpcInteractionsOutput> {
+        reboxed::npc_interactions(self.wiki_connection()?, npc)
+    }
+
+    /// One osrsreboxed-db runnable conversation of a transcript page.
+    pub fn npc_dialogue(
+        &self,
+        page: &str,
+        variant: Option<&str>,
+    ) -> Result<reboxed::NpcDialogueOutput> {
+        reboxed::npc_dialogue(self.wiki_connection()?, page, variant)
+    }
+
+    /// Dialogue across every cached transcript whose text contains `query` and/or whose
+    /// speaker is `speaker`.
+    pub fn search_dialogue(
+        &self,
+        request: &transcripts::DialogueSearch<'_>,
+    ) -> Result<transcripts::DialogueSearchOutput> {
+        let connection = self.wiki_connection()?;
+        let (matches, total) = transcripts::search(connection, request)?;
+        let mut sources = Vec::new();
+        let mut seen = HashSet::new();
+        for (page_id, _) in &matches {
+            if seen.insert(*page_id) {
+                sources.push(source(&self.page_row_by_id(connection, *page_id)?));
+            }
+        }
+        let results = matches
+            .into_iter()
+            .map(|(_, found)| found)
+            .collect::<Vec<_>>();
+        let end = request.offset + results.len();
+        let next_offset = (end < total).then_some(end);
+        let mut warnings = Vec::new();
+        if let Some(next) = next_offset {
+            warnings.push(format!(
+                "Returned {} of {total} matches; call again with offset={next} for more.",
+                results.len()
+            ));
+        }
+        Ok(transcripts::DialogueSearchOutput {
+            results,
+            total,
+            offset: request.offset,
+            next_offset,
+            warnings,
+            provenance: self.provenance("wiki", sources),
+        })
+    }
+
+    /// A `Transcript:` page and its stored HTML; `title` may omit the prefix or be a URL.
+    fn transcript_page(&self, title: &str) -> Result<(PageRow, String)> {
+        let title = wikitext::normalize_title(title);
+        let bare = match title.get(..transcripts::PREFIX.len()) {
+            Some(prefix) if prefix.eq_ignore_ascii_case(transcripts::PREFIX) => {
+                title[transcripts::PREFIX.len()..].trim_start()
+            }
+            _ => title.as_str(),
+        };
+        let wanted = format!("{}{bare}", transcripts::PREFIX);
+        let connection = self.wiki_connection()?;
+        let page = self
+            .resolve_page_id(connection, &wanted, "wiki", None)?
+            .map(|id| self.page_row_by_id(connection, id))
+            .transpose()?
+            .filter(|page| page.title.starts_with(transcripts::PREFIX))
+            .ok_or_else(|| {
+                anyhow!(
+                    "no transcript page {wanted} in the offline Wiki snapshot; search_wiki \"{bare} transcript\" can find its exact title"
+                )
+            })?;
+        let html = spawns::page_html(connection, page.id)?;
+        Ok((page, html))
+    }
+
+    /// Requirements from a quest page's `Quest details`.
+    pub fn quest_requirements(&self, quest: &str) -> Result<wikidata::QuestRequirementsOutput> {
+        let (page, html) = self.wiki_html(quest)?;
+        wikidata::quest_requirements(self.wiki_page(&page), &html)
+    }
+
+    /// Every `Infobox Item` version on an item page.
+    pub fn item_info(&self, item: &str) -> Result<wikidata::ItemInfoOutput> {
+        let (page, html) = self.wiki_html(item)?;
+        wikidata::item_info(self.wiki_page(&page), &html)
+    }
+
+    /// `Infobox Monster` variants with the page's spawn points and drop tables.
+    pub fn monster_info(
+        &self,
+        monster: &str,
+        variant: Option<&str>,
+    ) -> Result<wikidata::MonsterInfoOutput> {
+        let (page, html) = self.wiki_html(monster)?;
+        let (map_points, note) = self.page_spawn_rows(page.id, "npc")?;
+        let mut output = wikidata::monster_info(self.wiki_page(&page), &html, map_points, variant)?;
+        output.warnings.extend(note);
+        Ok(output)
+    }
+
+    /// One page of the rows in an item page's Drop sources table.
+    pub fn drop_sources(
+        &self,
+        item: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<wikidata::DropSourcesOutput> {
+        let (page, html) = self.wiki_html(item)?;
+        wikidata::drop_sources(self.wiki_page(&page), &html, limit, offset)
+    }
+
+    /// One page of the rows in an item page's Store locations list.
+    pub fn shops(&self, item: &str, limit: usize, offset: usize) -> Result<wikidata::ShopsOutput> {
+        let (page, html) = self.wiki_html(item)?;
+        wikidata::shops(self.wiki_page(&page), &html, limit, offset)
+    }
+
+    /// A bounded overview of an item's drops, shops, recipes, and ground spawns.
+    pub fn item_sources(
+        &self,
+        item: &str,
+        per_category_limit: usize,
+    ) -> Result<wikidata::ItemSourcesOutput> {
+        let (page, html) = self.wiki_html(item)?;
+        let (ground_spawns, note) = self.page_spawn_rows(page.id, "item")?;
+        let mut output = wikidata::item_sources(
+            self.wiki_page(&page),
+            &html,
+            ground_spawns,
+            per_category_limit,
+        )?;
+        output.warnings.extend(note);
+        Ok(output)
+    }
+
+    /// A Wiki page (title, underscore form, or URL; redirects and case resolve) and its
+    /// stored HTML.
+    fn wiki_html(&self, title: &str) -> Result<(PageRow, String)> {
+        let title = wikitext::normalize_title(title);
+        let connection = self.wiki_connection()?;
+        let id = self
+            .resolve_page_id(connection, &title, "wiki", None)?
+            .ok_or_else(|| {
+                anyhow!("page not found: {title}; use search_wiki to find the exact title")
+            })?;
+        let page = self.page_row_by_id(connection, id)?;
+        let html = spawns::page_html(connection, page.id)?;
+        Ok((page, html))
+    }
+
+    /// Spawn rows of one entity type stored for a page, or a note when the database has
+    /// no spawn index.
+    fn page_spawn_rows(
+        &self,
+        page_id: i64,
+        entity: &str,
+    ) -> Result<(Vec<spawns::PageSpawn>, Option<String>)> {
+        let connection = self.wiki_connection()?;
+        let indexed: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'spawns')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !indexed {
+            return Ok((
+                Vec::new(),
+                Some(
+                    "This database has no spawn index; run spawn-index to add spawn points."
+                        .to_string(),
+                ),
+            ));
+        }
+        let filters = spawns::PageSpawnFilters {
+            entity: Some(entity),
+            ..Default::default()
+        };
+        let (rows, _) = spawns::page_rows(connection, page_id, &filters)?;
+        Ok((rows.into_iter().map(|(spawn, _)| spawn).collect(), None))
+    }
+
+    fn wiki_page(&self, page: &PageRow) -> wikitext::WikiPage {
+        wikitext::WikiPage {
+            title: page.title.clone(),
+            url: page.url.clone(),
+            provenance: self.provenance("wiki", vec![source(page)]),
+        }
     }
 
     /// Returns one exact decoded cache record by the kind and ID from cache search results.
@@ -1508,7 +1935,11 @@ impl SearchEngine {
                 })
                 .into_iter()
                 .collect(),
-            provenance: self.provenance(source_kind, vec![source(&page)]),
+            provenance: if source_kind == "code" {
+                self.code_provenance(&[kind.trim()], vec![source(&page)])
+            } else {
+                self.provenance(source_kind, vec![source(&page)])
+            },
         })
     }
 
@@ -1557,9 +1988,9 @@ impl SearchEngine {
 
     fn page_row(&self, title: &str) -> Result<PageRow> {
         let page_id = self
-            .resolve_page_id(&self.connection, title, "wiki", None)?
+            .resolve_page_id(self.wiki_connection()?, title, "wiki", None)?
             .ok_or_else(|| anyhow!("page not found"))?;
-        self.page_row_by_id(&self.connection, page_id)
+        self.page_row_by_id(self.wiki_connection()?, page_id)
     }
 
     fn page_row_by_id(&self, connection: &Connection, page_id: i64) -> Result<PageRow> {
@@ -1623,19 +2054,6 @@ impl SearchEngine {
                     .unwrap_or("unknown")
                     .to_string(),
             }
-        } else if source_kind == "code" {
-            let code = self.code.as_ref();
-            Provenance {
-                sources,
-                attribution: "RuneLite contributors and individual Plugin Hub authors".to_string(),
-                license: "Per-source repository license".to_string(),
-                license_url: PLUGINHUB_SEARCHER_ORIGIN.to_string(),
-                transformed: true,
-                snapshot_date: code
-                    .and_then(|metadata| metadata.indexed_at.get(..10))
-                    .unwrap_or("unknown")
-                    .to_string(),
-            }
         } else {
             Provenance {
                 sources,
@@ -1645,6 +2063,45 @@ impl SearchEngine {
                 transformed: true,
                 snapshot_date: self.snapshot_date.clone(),
             }
+        }
+    }
+
+    /// Credits code rows to RuneLite/Plugin Hub, Microbot, or both, by their document kinds.
+    fn code_provenance(&self, kinds: &[&str], sources: Vec<SourceRef>) -> Provenance {
+        let code = self.code.as_ref();
+        let microbot = kinds.iter().filter(|kind| is_microbot_kind(kind)).count();
+        let (attribution, license, license_url) = if microbot == 0 {
+            (
+                "RuneLite contributors and individual Plugin Hub authors",
+                "Per-source repository license",
+                PLUGINHUB_SEARCHER_ORIGIN.to_string(),
+            )
+        } else if microbot == kinds.len() {
+            (
+                "Microbot contributors and Microbot Hub plugin authors",
+                "BSD-2-Clause",
+                code.map(|metadata| metadata.microbot_commit.as_str())
+                    .filter(|commit| !commit.is_empty())
+                    .map(|commit| format!("{MICROBOT_ORIGIN}/blob/{commit}/LICENSE"))
+                    .unwrap_or_else(|| format!("{MICROBOT_ORIGIN}/blob/main/LICENSE")),
+            )
+        } else {
+            (
+                "RuneLite contributors, individual Plugin Hub authors, Microbot contributors, and Microbot Hub plugin authors",
+                "Per-source repository license",
+                PLUGINHUB_SEARCHER_ORIGIN.to_string(),
+            )
+        };
+        Provenance {
+            sources,
+            attribution: attribution.to_string(),
+            license: license.to_string(),
+            license_url,
+            transformed: true,
+            snapshot_date: code
+                .and_then(|metadata| metadata.indexed_at.get(..10))
+                .unwrap_or("unknown")
+                .to_string(),
         }
     }
 }
@@ -1713,7 +2170,33 @@ pub fn verify_cache_index(database: &Path) -> Result<()> {
         [],
         |row| row.get::<_, String>(0),
     )?)?;
-    verify_page_count(&connection, "cache", metadata.entries)
+    verify_page_count(&connection, "cache", metadata.entries)?;
+    verify_gamevals_present(&connection)
+}
+
+/// The `gamevals` table must exist with pinned `npc`/`obj` rows; `verify` cannot
+/// re-parse the dump, so this checks presence, not exact row parity (build and update
+/// verify exact parity via `gamevals::verify_pinned`).
+fn verify_gamevals_present(connection: &Connection) -> Result<()> {
+    let tables: i64 = connection.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'gamevals'",
+        [],
+        |row| row.get(0),
+    )?;
+    if tables == 0 {
+        bail!("cache database has no gamevals table; rerun cache-index to add it");
+    }
+    for table in ["npc", "obj"] {
+        let rows: i64 = connection.query_row(
+            "SELECT count(*) FROM gamevals WHERE table_name = ?1 AND id IS NOT NULL",
+            [table],
+            |row| row.get(0),
+        )?;
+        if rows == 0 {
+            bail!("gamevals table {table} has no numeric rows; rerun cache-index");
+        }
+    }
+    Ok(())
 }
 
 /// Verifies the standalone RuneLite and Plugin Hub source index.
@@ -2251,9 +2734,12 @@ mod tests {
     }
 
     #[test]
-    fn code_update_replaces_the_entire_corpus() {
+    fn code_update_replaces_the_entire_corpus_of_an_older_database() {
         let mut connection = Connection::open_in_memory().unwrap();
         create_schema(&connection).unwrap();
+        connection
+            .execute_batch("DROP TABLE equipment_requirements; DROP TABLE equipment_items;")
+            .unwrap();
         let stale = CodeDocument {
             kind: "pluginrepo/example".to_string(),
             id: "README.md".to_string(),
@@ -2295,6 +2781,13 @@ mod tests {
                 entries: 1,
                 pluginhub_tooling_commit: "3".repeat(40),
                 http_api_commit: "4".repeat(40),
+                microbot_commit: "5".repeat(40),
+                microbot_committed_at: String::new(),
+                microbot_source_url: String::new(),
+                microbot_hub_commit: "6".repeat(40),
+                microbot_hub_committed_at: String::new(),
+                microbot_hub_source_url: String::new(),
+                microbot_plugins: 0,
             },
             documents: vec![current],
         };
@@ -2309,6 +2802,115 @@ mod tests {
             .unwrap();
         assert_eq!(kind, "pluginhub/example");
         assert_eq!(metadata_rows, 1);
+    }
+
+    #[test]
+    fn code_search_credits_each_corpus_by_result_kind() {
+        let root = tempfile::tempdir().unwrap();
+        let wiki_path = root.path().join("wiki.sqlite");
+        let code_path = root.path().join("code.sqlite");
+        let wiki = Connection::open(&wiki_path).unwrap();
+        create_schema(&wiki).unwrap();
+        wiki.execute(
+            "INSERT INTO meta(key, value) VALUES ('snapshot', ?1)",
+            [serde_json::to_string(&SnapshotMetadata {
+                snapshot_date: "2026-08-17".to_string(),
+                started_at: String::new(),
+                completed_at: String::new(),
+                wiki_origin: WIKI_ORIGIN.to_string(),
+                namespaces: vec![0],
+                enumerated_pages: 0,
+                included_pages: 0,
+                excluded_pages: 0,
+                aliases: 0,
+                content_license: CONTENT_LICENSE.to_string(),
+                content_license_url: CONTENT_LICENSE_URL.to_string(),
+            })
+            .unwrap()],
+        )
+        .unwrap();
+        drop(wiki);
+
+        let mut code = Connection::open(&code_path).unwrap();
+        create_schema(&code).unwrap();
+        let microbot_commit = "5".repeat(40);
+        let metadata = CodeMetadata {
+            pluginhub_commit: "1".repeat(40),
+            pluginhub_committed_at: String::new(),
+            runelite_commit: "2".repeat(40),
+            runelite_committed_at: String::new(),
+            indexed_at: "2026-09-23T00:00:00Z".to_string(),
+            pluginhub_source_url: String::new(),
+            runelite_source_url: String::new(),
+            plugins: 0,
+            entries: 2,
+            pluginhub_tooling_commit: "3".repeat(40),
+            http_api_commit: "4".repeat(40),
+            microbot_commit: microbot_commit.clone(),
+            microbot_committed_at: String::new(),
+            microbot_source_url: MICROBOT_ORIGIN.to_string(),
+            microbot_hub_commit: "6".repeat(40),
+            microbot_hub_committed_at: String::new(),
+            microbot_hub_source_url: String::new(),
+            microbot_plugins: 1,
+        };
+        code.execute(
+            "INSERT INTO meta(key, value) VALUES ('code', ?1)",
+            [serde_json::to_string(&metadata).unwrap()],
+        )
+        .unwrap();
+        let runelite_id = "runelite-client/src/main/java/WhipOverlay.java";
+        let documents = [
+            crate::code::code_document(
+                "microbothub/example",
+                "src/main/java/ExampleScript.java",
+                "src/main/java/ExampleScript.java",
+                "Microbot Hub example",
+                "class ExampleScript { void wield(String whip) {} }".to_string(),
+                &microbot_commit,
+                "",
+                MICROBOT_ORIGIN,
+            ),
+            crate::code::code_document(
+                "runelite-client",
+                runelite_id,
+                runelite_id,
+                "RuneLite runelite-client",
+                "class WhipOverlay { String whip; }".to_string(),
+                &"2".repeat(40),
+                "",
+                crate::code::RUNELITE_ORIGIN,
+            ),
+        ];
+        let transaction = code.transaction().unwrap();
+        for (index, document) in documents.iter().enumerate() {
+            insert_code_document(&transaction, document, -1 - index as i64, "").unwrap();
+        }
+        transaction.commit().unwrap();
+        drop(code);
+
+        let engine = SearchEngine::open(&wiki_path, None, Some(&code_path)).unwrap();
+        let microbot = engine
+            .search_code("whip", 5, Some("microbothub/example"))
+            .unwrap();
+        assert_eq!(microbot.results.len(), 1);
+        assert_eq!(microbot.provenance.license, "BSD-2-Clause");
+        assert_eq!(
+            microbot.provenance.license_url,
+            format!("{MICROBOT_ORIGIN}/blob/{microbot_commit}/LICENSE")
+        );
+
+        let mixed = engine.search_code("whip", 5, None).unwrap();
+        assert_eq!(mixed.results.len(), 2);
+        assert_eq!(mixed.provenance.license, "Per-source repository license");
+        assert!(mixed.provenance.attribution.contains("RuneLite"));
+        assert!(mixed.provenance.attribution.contains("Microbot"));
+
+        let runelite = engine.code_entry("runelite-client", runelite_id).unwrap();
+        assert_eq!(
+            runelite.provenance.attribution,
+            "RuneLite contributors and individual Plugin Hub authors"
+        );
     }
 
     #[test]

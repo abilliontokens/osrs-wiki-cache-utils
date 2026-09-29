@@ -13,9 +13,29 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::microbot::{MICROBOT_HUB_ORIGIN, MICROBOT_ORIGIN, read_microbot_sources};
+
 pub(crate) const PLUGINHUB_SEARCHER_ORIGIN: &str = "https://github.com/JZomDev/pluginhub-searcher";
 pub(crate) const RUNELITE_ORIGIN: &str = "https://github.com/runelite/runelite";
 type PluginParts = (PathBuf, Vec<String>, HashMap<String, String>);
+
+/// A Git checkout and the exact commit the index must read from it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Checkout<'a> {
+    pub root: &'a Path,
+    pub commit: &'a str,
+}
+
+/// Every pinned checkout that feeds the code index.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CodeSources<'a> {
+    pub pluginhub: Checkout<'a>,
+    pub runelite: Checkout<'a>,
+    pub tooling: Checkout<'a>,
+    pub http_api: Checkout<'a>,
+    pub microbot: Checkout<'a>,
+    pub microbot_hub: Checkout<'a>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CodeDocument {
@@ -46,6 +66,25 @@ pub(crate) struct CodeMetadata {
     pub entries: usize,
     pub pluginhub_tooling_commit: String,
     pub http_api_commit: String,
+    pub microbot_commit: String,
+    pub microbot_committed_at: String,
+    pub microbot_source_url: String,
+    pub microbot_hub_commit: String,
+    pub microbot_hub_committed_at: String,
+    pub microbot_hub_source_url: String,
+    pub microbot_plugins: usize,
+}
+
+impl CodeMetadata {
+    /// Whether both metadata values pin every source to the same commit.
+    pub fn same_sources(&self, other: &Self) -> bool {
+        self.pluginhub_commit == other.pluginhub_commit
+            && self.runelite_commit == other.runelite_commit
+            && self.pluginhub_tooling_commit == other.pluginhub_tooling_commit
+            && self.http_api_commit == other.http_api_commit
+            && self.microbot_commit == other.microbot_commit
+            && self.microbot_hub_commit == other.microbot_hub_commit
+    }
 }
 
 #[derive(Debug)]
@@ -77,51 +116,43 @@ struct PluginFile {
     content: String,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn read_code_sources(
-    pluginhub_root: &Path,
-    pluginhub_commit: &str,
-    runelite_root: &Path,
-    runelite_commit: &str,
-    tooling_root: &Path,
-    tooling_commit: &str,
-    http_api_root: &Path,
-    http_api_commit: &str,
-) -> Result<CodeSnapshot> {
-    let pluginhub_commit =
-        validate_checkout(pluginhub_root, pluginhub_commit, "Plugin Hub source")?;
+pub(crate) fn read_code_sources(sources: &CodeSources<'_>) -> Result<CodeSnapshot> {
+    let pluginhub_commit = validate_checkout(
+        sources.pluginhub.root,
+        sources.pluginhub.commit,
+        "Plugin Hub source",
+    )?;
     let pluginhub_committed_at = git(
-        pluginhub_root,
+        sources.pluginhub.root,
         &["show", "-s", "--format=%cI", &pluginhub_commit],
     )?;
     let (runelite_commit, runelite_committed_at, runelite) = read_git_java_documents(
-        runelite_root,
-        runelite_commit,
+        sources.runelite,
         &["runelite-api", "runelite-client"],
         None,
         "RuneLite",
         RUNELITE_ORIGIN,
     )?;
     let (pluginhub_tooling_commit, _, tooling) = read_git_java_documents(
-        tooling_root,
-        tooling_commit,
+        sources.tooling,
         &["."],
         Some("pluginhub-tooling"),
         "Plugin Hub tooling",
         "https://github.com/runelite/plugin-hub-tooling",
     )?;
     let (http_api_commit, _, http_api) = read_git_java_documents(
-        http_api_root,
-        http_api_commit,
+        sources.http_api,
         &["http-api"],
         Some("runelite-http-api"),
         "RuneLite HTTP API",
         "https://github.com/runelite/api.runelite.net",
     )?;
-    let (mut documents, plugins) = read_pluginhub(pluginhub_root, &pluginhub_committed_at)?;
+    let microbot = read_microbot_sources(sources.microbot, sources.microbot_hub)?;
+    let (mut documents, plugins) = read_pluginhub(sources.pluginhub.root, &pluginhub_committed_at)?;
     documents.extend(runelite);
     documents.extend(tooling);
     documents.extend(http_api);
+    documents.extend(microbot.documents);
     documents.sort_by(|left, right| (&left.kind, &left.id).cmp(&(&right.kind, &right.id)));
     if documents.is_empty() {
         bail!("code sources contain no searchable documents");
@@ -139,38 +170,31 @@ pub(crate) fn read_code_sources(
             entries: documents.len(),
             pluginhub_tooling_commit,
             http_api_commit,
+            microbot_commit: microbot.client_commit,
+            microbot_committed_at: microbot.client_committed_at,
+            microbot_source_url: MICROBOT_ORIGIN.to_string(),
+            microbot_hub_commit: microbot.hub_commit,
+            microbot_hub_committed_at: microbot.hub_committed_at,
+            microbot_hub_source_url: MICROBOT_HUB_ORIGIN.to_string(),
+            microbot_plugins: microbot.plugins,
         },
         documents,
     })
 }
 
 fn read_git_java_documents(
-    root: &Path,
-    expected_commit: &str,
+    checkout: Checkout<'_>,
     roots: &[&str],
     kind: Option<&str>,
     title: &str,
     origin: &str,
 ) -> Result<(String, String, Vec<CodeDocument>)> {
-    let commit = validate_checkout(root, expected_commit, title)?;
+    let root = checkout.root;
+    let commit = validate_checkout(root, checkout.commit, title)?;
     let committed_at = git(root, &["show", "-s", "--format=%cI", &commit])?;
-    let mut arguments = vec!["ls-tree", "-r", "--name-only", commit.as_str(), "--"];
-    arguments.extend_from_slice(roots);
-    let paths = git(root, &arguments)?;
     let mut documents = Vec::new();
-    for path in paths.lines() {
-        validate_path(path)?;
-        if !is_java(path) {
-            continue;
-        }
-        let bytes =
-            fs::read(root.join(path)).with_context(|| format!("read {title} file {path}"))?;
-        if bytes.contains(&0) {
-            bail!("{title} Java file contains NUL bytes: {path}");
-        }
-        let content = String::from_utf8(bytes)
-            .with_context(|| format!("decode UTF-8 {title} Java file {path}"))?;
-        let kind = kind.unwrap_or_else(|| path.split('/').next().unwrap_or(path));
+    for (path, content) in git_java_files(root, &commit, roots, title)? {
+        let kind = kind.unwrap_or_else(|| path.split('/').next().unwrap_or(&path));
         let document_title = if title == "RuneLite" {
             format!("RuneLite {kind}")
         } else {
@@ -178,8 +202,8 @@ fn read_git_java_documents(
         };
         documents.push(code_document(
             kind,
-            path,
-            path,
+            &path,
+            &path,
             &document_title,
             content,
             &commit,
@@ -188,6 +212,34 @@ fn read_git_java_documents(
         ));
     }
     Ok((commit, committed_at, documents))
+}
+
+pub(crate) fn git_java_files(
+    root: &Path,
+    commit: &str,
+    roots: &[&str],
+    label: &str,
+) -> Result<Vec<(String, String)>> {
+    validate_sha(commit, &format!("{label} commit"))?;
+    let mut arguments = vec!["ls-tree", "-r", "--name-only", commit, "--"];
+    arguments.extend_from_slice(roots);
+    let paths = git(root, &arguments)?;
+    let mut files = Vec::new();
+    for path in paths.lines() {
+        validate_path(path)?;
+        if !is_java(path) {
+            continue;
+        }
+        let bytes =
+            fs::read(root.join(path)).with_context(|| format!("read {label} file {path}"))?;
+        if bytes.contains(&0) {
+            bail!("{label} Java file contains NUL bytes: {path}");
+        }
+        let content = String::from_utf8(bytes)
+            .with_context(|| format!("decode UTF-8 {label} Java file {path}"))?;
+        files.push((path.to_string(), content));
+    }
+    Ok(files)
 }
 
 fn read_pluginhub(root: &Path, committed_at: &str) -> Result<(Vec<CodeDocument>, usize)> {
@@ -298,7 +350,7 @@ fn read_plugin_part(directory: &Path, part: &str) -> Result<Vec<PluginRecord>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn code_document(
+pub(crate) fn code_document(
     kind: &str,
     id: &str,
     path: &str,
@@ -331,7 +383,7 @@ fn is_java(path: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("java"))
 }
 
-fn validate_checkout(root: &Path, expected: &str, label: &str) -> Result<String> {
+pub(crate) fn validate_checkout(root: &Path, expected: &str, label: &str) -> Result<String> {
     validate_sha(expected, &format!("{label} commit"))?;
     let expected = expected.to_ascii_lowercase();
     let actual = git(root, &["rev-parse", "HEAD"])?;
@@ -375,7 +427,7 @@ fn sha256(content: &str) -> String {
     format!("{:x}", Sha256::digest(content.as_bytes()))
 }
 
-fn git(root: &Path, arguments: &[&str]) -> Result<String> {
+pub(crate) fn git(root: &Path, arguments: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)

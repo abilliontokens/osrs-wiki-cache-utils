@@ -292,7 +292,7 @@ fn render_table(table: &Wikinode) -> String {
     lines.join("\n")
 }
 
-fn direct_rows(table: &Wikinode) -> Vec<Wikinode> {
+pub(crate) fn direct_rows(table: &Wikinode) -> Vec<Wikinode> {
     let mut rows = Vec::new();
     for child in table.children() {
         match tag_name(&child).as_deref() {
@@ -392,11 +392,11 @@ fn push_text(blocks: &mut Vec<String>, value: String) {
     }
 }
 
-fn compact_space(value: &str) -> String {
+pub(crate) fn compact_space(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn tag_name(node: &Wikinode) -> Option<String> {
+pub(crate) fn tag_name(node: &Wikinode) -> Option<String> {
     node.as_element()
         .map(|element| element.name.local.to_string())
 }
