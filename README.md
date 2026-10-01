@@ -91,8 +91,9 @@ Invoke-WebRequest "$base/cache.sqlite" -OutFile cache.sqlite
 .\osrs-wiki-cache-utils.exe cache-search --database wiki.sqlite --cache-database cache.sqlite --kind config/obj "abyssal whip"
 ```
 
-The cache index covers decoded configs, interfaces, scripts, and symbols. It
-does not include binary assets such as maps, models, sprites, or audio.
+The cache index covers decoded configs, defaults, interfaces, scripts, and
+symbols. It does not include binary assets such as maps, models, sprites, or
+audio.
 
 ### Search RuneLite, Plugin Hub, and Microbot code
 
@@ -573,9 +574,9 @@ $BIN cache-index \
 ```
 
 Besides the searchable records, `cache-index` refreshes a `gamevals` table from
-`symbols/**/*.sym`; older cache databases gain it on their next run. Keep
-`core.autocrlf=false` on Windows: a CRLF checkout changes every record's
-content and turns a routine update into a full rewrite.
+`symbols/**/*.sym`; older cache databases gain it on their next run. Line
+endings are normalized when the dump is read, so a CRLF checkout or a CRLF
+revision does not change record content.
 
 Rerun these commands to update the data. Unchanged records are reused, and
 interrupted builds resume automatically.

@@ -142,6 +142,10 @@ pub(crate) fn read_cache_dump(root: &Path, expected_commit: &str) -> Result<Cach
 fn read_documents(root: &Path) -> Result<Vec<CacheDocument>> {
     let mut documents = Vec::new();
     read_config_documents(root, &mut documents)?;
+    // Older dumps predate the defaults directory.
+    if root.join("defaults").is_dir() {
+        read_file_documents(root, "defaults", &mut documents)?;
+    }
     read_file_documents(root, "interface", &mut documents)?;
     read_file_documents(root, "script", &mut documents)?;
     read_symbol_documents(root, &mut documents)?;
@@ -288,8 +292,16 @@ fn files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Reads a dump file as UTF-8 with LF line endings. The dump repository has
+/// shipped both LF and CRLF revisions, so normalizing keeps a record's content
+/// and hash stable across line-ending flips instead of rewriting every entry.
 fn read_text(path: &Path) -> Result<String> {
-    fs::read_to_string(path).with_context(|| format!("read UTF-8 cache dump {}", path.display()))
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("read UTF-8 cache dump {}", path.display()))?;
+    if !content.contains('\r') {
+        return Ok(content);
+    }
+    Ok(content.replace("\r\n", "\n"))
 }
 
 fn relative_path(root: &Path, path: &Path) -> Result<String> {
@@ -388,9 +400,34 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_crlf_dump_content() {
+        let root = tempdir().unwrap();
+        for directory in ["config", "interface", "script", "symbols"] {
+            fs::create_dir_all(root.path().join(directory)).unwrap();
+        }
+        fs::write(
+            root.path().join("config/dump.obj"),
+            "// 4151\r\n[abyssal_whip]\r\nname=Abyssal whip\r\n",
+        )
+        .unwrap();
+        let documents = read_documents(root.path()).unwrap();
+        assert_eq!(documents.len(), 1);
+        assert_eq!(
+            documents[0].content,
+            "// 4151\n[abyssal_whip]\nname=Abyssal whip\n"
+        );
+    }
+
+    #[test]
     fn reads_each_supported_dump_shape() {
         let root = tempdir().unwrap();
-        for directory in ["config", "interface", "script", "symbols/constant"] {
+        for directory in [
+            "config",
+            "defaults",
+            "interface",
+            "script",
+            "symbols/constant",
+        ] {
             fs::create_dir_all(root.path().join(directory)).unwrap();
         }
         fs::write(
@@ -401,6 +438,11 @@ mod tests {
         fs::write(
             root.path().join("config/dump.texture"),
             "[material_0]\nsprite=door\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("defaults/graphics.defaults"),
+            "unknown1=313\nheadingindicator=model_57378,model_57379\n",
         )
         .unwrap();
         fs::write(
@@ -421,7 +463,7 @@ mod tests {
 
         let mut documents = read_documents(root.path()).unwrap();
         documents.sort_by(|left, right| (&left.kind, &left.id).cmp(&(&right.kind, &right.id)));
-        assert_eq!(documents.len(), 5);
+        assert_eq!(documents.len(), 6);
         assert!(documents.iter().any(|document| {
             document.kind == "config/obj"
                 && document.id == "4151"
@@ -431,6 +473,11 @@ mod tests {
             documents
                 .iter()
                 .any(|document| { document.kind == "interface" && document.id == "465" })
+        );
+        assert!(
+            documents
+                .iter()
+                .any(|document| { document.kind == "defaults" && document.id == "graphics" })
         );
         assert!(documents.iter().any(|document| {
             document.kind == "script" && document.id == "123" && document.symbol == "ge_init"

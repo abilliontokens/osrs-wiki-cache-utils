@@ -446,7 +446,7 @@ impl OfflineWiki {
 
     #[tool(
         name = "search_cache",
-        description = "Search revision-pinned decoded OSRS game-cache definitions, interfaces, scripts, and symbols. Use kind to restrict results, for example config/loc, config/varbit, interface, or script. Results include the kind and ID needed for get_cache_entry."
+        description = "Search revision-pinned decoded OSRS game-cache definitions, defaults, interfaces, scripts, and symbols. Use kind to restrict results, for example config/loc, config/varbit, interface, or script. Results include the kind and ID needed for get_cache_entry."
     )]
     pub async fn search_cache(
         &self,
