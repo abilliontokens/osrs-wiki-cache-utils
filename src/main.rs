@@ -487,7 +487,7 @@ enum Command {
         rsprox: RsproxArgs,
         /// Substring matched against fingerprint keys.
         query: String,
-        /// Comma-separated fingerprint fields, e.g. `npcs,objs,msgs`.
+        /// Comma-separated fingerprint fields, e.g. `npcs,objs,msgs` or `seqs,spotanims,sounds`.
         #[arg(long)]
         fields: Option<String>,
         /// Case-sensitive matching: separates chat text from gameval keys.
@@ -495,6 +495,20 @@ enum Command {
         match_case: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+    },
+    /// Rebuild the animation/graphic/sound fields (`seqs`, `spotanims`,
+    /// `sounds`) of the database's `fingerprints.json` sidecar, keeping
+    /// every distinct key per capture. Legacy fields are preserved untouched.
+    RsproxIndex {
+        #[command(flatten)]
+        rsprox: RsproxArgs,
+        /// Sidecar to rewrite; defaults to `<database>/fingerprints.json`.
+        #[arg(long)]
+        sidecar: Option<PathBuf>,
+        /// Cache index database (`cache.sqlite`) for resolving bare anim and
+        /// graphic ids to gameval names. Without it, bare ids stay bare.
+        #[arg(long)]
+        gameval_database: Option<PathBuf>,
     },
     /// Search one capture's packets by name, text, and tick range.
     RsproxSearch {
@@ -1019,6 +1033,24 @@ async fn run(command: Command) -> Result<()> {
             let tool = rsprox.tool();
             let output = tool.find(&query, fields.as_deref(), match_case, limit)?;
             println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+        Command::RsproxIndex {
+            rsprox,
+            sidecar,
+            gameval_database,
+        } => {
+            let tool = rsprox.tool();
+            let root = tool.database_root().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No transcript database configured. Set RSPROX_DB (or --rsprox-database) to a sorted folder holding fingerprints.json."
+                )
+            })?;
+            let report = rsprox::fingerprints::rebuild(
+                &root,
+                sidecar.as_deref(),
+                gameval_database.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::RsproxSearch {
             rsprox,

@@ -261,7 +261,7 @@ pub struct RsproxListRequest {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct RsproxFindRequest {
     pub query: String,
-    /// Comma-separated fingerprint fields, e.g. `npcs,objs,msgs`.
+    /// Comma-separated fingerprint fields, e.g. `npcs,objs,msgs` or `seqs,spotanims,sounds`.
     pub fields: Option<String>,
     /// Case-sensitive matching: separates chat text from gameval keys.
     pub match_case: Option<bool>,
@@ -838,7 +838,7 @@ impl OfflineWiki {
 
     #[tool(
         name = "rsprox_find",
-        description = "Finds WHICH captures mention something, across a whole sorted transcript database at once — use this before rsprox_search when you do not already know the capture. Reads the `fingerprints.json` sidecar written by sort_captures.py (folder from RSPROX_DB, else auto-detected under ~/Projects), so it covers thousands of transcripts without opening them. `query` substring-matches fingerprint keys: npc/loc/obj/item gamevals, chat and game messages, interface names, varbits, varps, regions, animations. Narrow with `fields` (comma-separated, e.g. `npcs,objs,msgs`) — a bare name usually also hits the per-login `varps`/`varbits` dump that nearly every capture carries and that means nothing. `match_case=true` separates chat text (`Bryophyta`) from lowercase gameval keys (`total_bryophyta_kills`). Results rank by mention count and name the matching keys, so you can see why each capture matched. The index is lossy BOTH ways: each capture keeps only its most frequent keys per field, so a rare entity in a long session is absent even though the transcript contains it, and runclientscript payloads are never indexed. Treat a hit as a lead and a MISS as unknown; confirm either way with rsprox_search."
+        description = "Finds WHICH captures mention something, across a whole sorted transcript database at once — use this before rsprox_search when you do not already know the capture. Reads the `fingerprints.json` sidecar (folder from RSPROX_DB, else auto-detected under ~/Projects; the animation, graphic and sound fields are maintained by the rsprox-index CLI subcommand), so it covers thousands of transcripts without opening them. `query` substring-matches fingerprint keys: npc/loc/obj/item gamevals, chat and game messages, interface names, varbits, varps, regions, animations, graphics and sounds. Narrow with `fields` (comma-separated, e.g. `npcs,objs,msgs` or `seqs,spotanims,sounds`) — a bare name usually also hits the per-login `varps`/`varbits` dump that nearly every capture carries and that means nothing. `match_case=true` separates chat text (`Bryophyta`) from lowercase gameval keys (`total_bryophyta_kills`). Results rank by mention count and name the matching keys, so you can see why each capture matched. The index is lossy BOTH ways: each capture's legacy fields keep only their most frequent keys (the animation, graphic and sound fields keep every distinct key instead), so a rare entity in a long session is absent even though the transcript contains it, and runclientscript payloads are never indexed. Treat a hit as a lead and a MISS as unknown; confirm either way with rsprox_search."
     )]
     pub async fn rsprox_find(
         &self,

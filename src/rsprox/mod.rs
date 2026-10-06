@@ -22,13 +22,15 @@
 //! the index, so a capture surfaced by `rsprox_find` can be searched and read
 //! by name alone.
 //!
-//! The index is a filter, not an oracle: it only carries the fields
-//! `sort_captures.py` extracts, and each field is capped per capture, so a
-//! rare mention can be absent. Packet payloads with no fingerprint field at
-//! all — `runclientscript` string arguments, for one — are invisible there.
+//! The index is a filter, not an oracle: its legacy fields are capped per
+//! capture, so a rare mention can be absent, while the `rsprox-index`
+//! animation, graphic and sound fields (`seqs`, `spotanims`, `sounds`) keep
+//! every distinct key. Packet payloads with no fingerprint field at all —
+//! `runclientscript` string arguments, for one — are invisible there.
 //! Always confirm a hit with `rsprox_search`.
 
 pub mod convert;
+pub mod fingerprints;
 pub mod index;
 pub mod transcript;
 
@@ -229,9 +231,14 @@ impl Rsprox {
         self.jar.clone()
     }
 
+    /// Resolved transcript-database root, if one is configured.
+    pub(crate) fn database_root(&self) -> Option<PathBuf> {
+        self.index.resolve()
+    }
+
     /// Answers "which captures mention this?" across the whole sorted
     /// transcript database. `fields` is a comma-separated fingerprint-field
-    /// filter (`npcs,objs,msgs`); `None`/blank searches all fields.
+    /// filter (`npcs,objs,msgs` or `seqs,spotanims,sounds`); `None`/blank searches all fields.
     pub fn find(
         &self,
         query: &str,
