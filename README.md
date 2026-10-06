@@ -385,12 +385,13 @@ parsed captures without restarting the server.
 
 Play the live game through RSProx and it transcribes every packet to
 `<rsprox-home>/binary/<game>/<capture>.txt` (decoded, with named
-varps/varbits/components). Six CLI subcommands and six MCP tools work over
+varps/varbits/components). Seven CLI subcommands and six MCP tools work over
 those transcripts plus a sorted transcript database — no `--database` needed:
 
 ```sh
 ./osrs-wiki-cache-utils rsprox-list --rsprox-database /path/to/sorted/by-activity
 ./osrs-wiki-cache-utils rsprox-find --rsprox-database /path/to/sorted/by-activity --fields msgs Bryophyta
+./osrs-wiki-cache-utils rsprox-index --rsprox-database /path/to/sorted/by-activity --gameval-database cache.sqlite
 ./osrs-wiki-cache-utils rsprox-search --capture rsprox-571-rev227 --packet message_game --query Bryophyta
 ./osrs-wiki-cache-utils rsprox-read --capture rsprox-571-rev227 --start-line 9846 --end-line 9848
 ./osrs-wiki-cache-utils rsprox-ticks --capture rsprox-571-rev227 --tick 292
@@ -402,16 +403,24 @@ those transcripts plus a sorted transcript database — no `--database` needed:
   `~/Projects` holding `fingerprints.json` (the sorted `output/` of an
   rsprox-database)
 - `rsprox_find` answers *which* capture mentions an npc / obj / message /
-  varbit by reading that database's `fingerprints.json` sidecar, so thousands
-  of transcripts are filtered without opening any. Narrow with `fields`
-  (`npcs,objs,msgs`): an unfiltered name also hits the per-login
-  `varps`/`varbits` dump nearly every capture carries. `match_case=true`
-  separates chat text (`Bryophyta`) from lowercase gameval keys
-  (`total_bryophyta_kills`)
+  varbit / animation / graphic / sound by reading that database's
+  `fingerprints.json` sidecar, so thousands of transcripts are filtered
+  without opening any. Narrow with `fields`
+  (`npcs,objs,msgs` or `seqs,spotanims,sounds`): an unfiltered name also hits
+  the per-login `varps`/`varbits` dump nearly every capture carries.
+  `match_case=true` separates chat text (`Bryophyta`) from lowercase gameval
+  keys (`total_bryophyta_kills`)
+- `rsprox-index` rebuilds the animation, graphic and sound fields (`seqs`
+  from `[sequence]`, `spotanims` from `[spotanim]`, `sounds` from
+  `[synth_sound]` / `[sound_area]`), resolving bare ids to gameval names via
+  `--gameval-database cache.sqlite`. Keys read `name (id)` (sounds are bare
+  ids — Jagex never named synths), so `rsprox-find 4847` and
+  `rsprox-find aide_drawing_chalk_circle` find the same captures
 - **The index is lossy both ways.** A hit is a lead, not proof; a **miss is
-  not absence**. `sort_captures.py` keeps only each capture's most frequent
+  not absence**. The legacy fields keep only each capture's most frequent
   keys per field, so a rare npc or item in a long session is dropped from the
-  index while the transcript still contains it. `runclientscript` payloads
+  index while the transcript still contains it — but the `rsprox-index`
+  fields keep every distinct key. `runclientscript` payloads
   have no field at all. Confirm either direction with `rsprox_search`
 - File coverage counts only capture-named `rsprox-<n>-rev<m>.txt`; hand-named
   notes and spawn definitions are never indexed and are not reported as a

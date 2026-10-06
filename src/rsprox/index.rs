@@ -2,10 +2,13 @@
 //! thousands of `.txt` recordings sorted into category folders (`bosses/`,
 //! `skills/`, `quests/`, …), which are far too large to grep one by one.
 //!
-//! The database ships a `fingerprints.json` sidecar (also `.gz`), written by
-//! `sort_captures.py`: a JSON array with one object per transcript, each
-//! holding the entities that transcript mentions as `name -> occurrence
-//! count` maps.
+//! The database ships a `fingerprints.json` sidecar (also `.gz`): a JSON
+//! array with one object per transcript, each holding the entities that
+//! transcript mentions as `name -> occurrence count` maps. The legacy fields
+//! (`npcs`, `locs`, `objs`, `msgs`, `components`, `scripts`, `varbits`,
+//! `varps`) were written by an external sort script; the `rsprox-index` CLI
+//! subcommand merges in `seqs`, `spotanims` and `sounds` (player/npc
+//! animations, graphics, sound effects).
 //!
 //! ```json
 //! { "file": "rsprox-569-rev227.txt", "dir": "/…/output/treasure-trails", "ticks": 3332,
@@ -21,12 +24,14 @@
 //! Two limits are deliberate and surfaced in every result rather than hidden:
 //!
 //! - **The index is a filter, not an oracle.** It only carries the fields
-//!   `sort_captures.py` extracts, and each field is capped per capture, so a
-//!   rare mention can be absent. Packet payloads with no fingerprint field at
-//!   all — `runclientscript` string arguments, for one — are invisible here.
-//!   Always confirm a hit with `rsprox_search`.
+//!   the sidecar builders extract, and each legacy field is capped at 150
+//!   keys per capture, so a rare mention can be absent. The `rsprox-index`
+//!   fields (`seqs`, `spotanims`, `sounds`) keep every distinct key instead.
+//!   Packet payloads with no fingerprint field at all — `runclientscript`
+//!   string arguments, for one — are invisible here. Always confirm a hit
+//!   with `rsprox_search`.
 //! - **Coverage can lag the folder.** Transcripts added since the last
-//!   `sort_captures.py` run, or named outside the `rsprox-<n>-rev<m>.txt`
+//!   sidecar rebuild, or named outside the `rsprox-<n>-rev<m>.txt`
 //!   convention, are simply absent. [`RsproxIndex::find`] counts the `.txt`
 //!   files on disk and reports the shortfall.
 //!
@@ -1032,7 +1037,7 @@ fn fold_lower(text: &str) -> String {
 
 /// Counts only files following the capture convention. A database also holds
 /// hand-named notes and spawn definitions (`Locations.txt`, `Chart
-/// wreck.txt`) that `sort_captures.py` will never index; reporting those as
+/// wreck.txt`) that no sidecar builder will ever index; reporting those as
 /// a shortfall would nag on every call with no action that could ever fix it.
 fn coverage(indexed_names: &BTreeSet<String>, disk: &DiskView) -> Coverage {
     let mut unindexed: Vec<String> = disk
@@ -1051,7 +1056,7 @@ fn coverage(indexed_names: &BTreeSet<String>, disk: &DiskView) -> Coverage {
 }
 
 /// "Scanned", not "indexed": every file was read, but only each one's top
-/// keys were kept.
+/// legacy keys were kept.
 fn describe_coverage(coverage: &Coverage) -> String {
     if coverage.unindexed == 0 {
         return format!(
@@ -1066,13 +1071,13 @@ fn describe_coverage(coverage: &Coverage) -> String {
         ""
     };
     format!(
-        "Files: {}/{} capture transcripts scanned; {} NOT searched here ({sample}{ellipsis}). Regenerate fingerprints.json (sort_captures.py) to include them.",
+        "Files: {}/{} capture transcripts scanned; {} NOT searched here ({sample}{ellipsis}). Rebuild fingerprints.json (rsprox-index) to include them.",
         coverage.indexed, coverage.on_disk, coverage.unindexed,
     )
 }
 
-/// `rsprox-<recording>-rev<revision>.txt` — the only shape
-/// `sort_captures.py` indexes.
+/// `rsprox-<recording>-rev<revision>.txt` — the only shape sidecar builders
+/// index.
 pub(crate) fn is_capture_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("rsprox-") else {
         return false;
@@ -1238,7 +1243,7 @@ fn sidecar_mtime(path: &Path) -> Option<u128> {
 
 fn missing_index_message(root: &Path) -> String {
     format!(
-        "No '{INDEX_NAME}' (or '{INDEX_NAME}.gz') under '{}'. Generate one with sort_captures.py, or point RSPROX_DB at a database that has it.",
+        "No '{INDEX_NAME}' (or '{INDEX_NAME}.gz') under '{}'. Generate one with rsprox-index, or point RSPROX_DB at a database that has it.",
         root.display()
     )
 }
@@ -1314,16 +1319,16 @@ const CAPTURES_PER_CATEGORY: i64 = 25;
 /// Keys shown per fingerprint field; the rest count as omitted.
 const HITS_PER_FIELD: usize = 6;
 const COVERAGE_SAMPLE: usize = 3;
-const DATABASE_WALK_DEPTH: usize = 6;
+pub(crate) const DATABASE_WALK_DEPTH: usize = 6;
 const PROJECTS_WALK_DEPTH: usize = 6;
 
-const NO_DATABASE_CONFIGURED: &str = "No transcript database configured. Set RSPROX_DB (or --rsprox-database) to a sorted output/ folder holding fingerprints.json (generate it with sort_captures.py), or place one under ~/Projects.";
+const NO_DATABASE_CONFIGURED: &str = "No transcript database configured. Set RSPROX_DB (or --rsprox-database) to a sorted output/ folder holding fingerprints.json (generate it with rsprox-index), or place one under ~/Projects.";
 
 /// The index is lossy in BOTH directions, and the miss direction is the
-/// dangerous one: `sort_captures.py` keeps only each capture's most frequent
-/// keys per field, so a rare npc or item in a long session is absent from the
-/// index while the transcript holds it.
-pub(crate) const NOT_ABSENCE: &str = "An index hit is a filter, not proof — and an index MISS is not absence. Each capture keeps only its most frequent keys per field, so a rare entity in a busy session is dropped entirely, and packet payloads such as runclientscript strings are never indexed. Confirm either way with rsprox_search on the capture.";
+/// dangerous one: each capture's legacy fields keep only their most frequent
+/// keys, so a rare npc or item in a long session is absent from the index
+/// while the transcript holds it.
+pub(crate) const NOT_ABSENCE: &str = "An index hit is a filter, not proof — and an index MISS is not absence. Each capture's legacy fields keep only their most frequent keys, so a rare entity in a busy session is dropped entirely (the rsprox-index animation, graphic and sound fields keep every distinct key instead), and packet payloads such as runclientscript strings are never indexed. Confirm either way with rsprox_search on the capture.";
 
 #[cfg(test)]
 mod tests {
@@ -1547,7 +1552,7 @@ mod tests {
             .coverage;
 
         // rsprox-3 is a real transcript nobody indexed; Locations.txt is a
-        // spawn-definition file sort_captures.py will never index, so nagging
+        // spawn-definition file no sidecar builder will ever index, so nagging
         // about it would be noise forever.
         assert_eq!(coverage.indexed, 3);
         assert_eq!(coverage.on_disk, 4);
